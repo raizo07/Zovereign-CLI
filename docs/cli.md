@@ -1,114 +1,142 @@
 # The `zovereign` CLI
 
-`cli/zovereign` is a single-file Python 3 program that runs on your machine and
-drives Docker for you. It checks that the machine can host the stack, installs
-it, reports progress while the snapshots are restored, updates the image,
-installs a boot service, and diagnoses or repairs a broken deployment.
+`zovereign` installs, supervises, updates, and repairs your own self-sovereign
+Zcash infrastructure: an archive Zakura node and lightwalletd, restored from
+published snapshots and kept healthy on your machine.
 
-It has no third-party dependencies: Python 3.9 or newer and Docker are enough.
+It is a Rust workspace with the same split as the upstream CLI:
 
-## Install the command
+| Crate | Responsibility |
+| --- | --- |
+| `zovereign-core` | Configuration, Docker transport, preflight, lifecycle decisions, diagnosis. No terminal I/O. |
+| `zovereign-cli` | The `zovereign` binary: argument parsing, prompts, colours, progress rendering. |
+
+A desktop application can drive `zovereign-core` directly without scraping
+terminal output.
+
+## Requirements
+
+- Rust 1.89 or newer to build. A published binary needs no toolchain.
+- Docker Desktop (macOS) or Docker Engine (Linux) to run.
+- A machine that can hold the data: **4 CPU cores, 16 GiB RAM, a 1 TB SSD**.
+  The first sync downloads about 300 GB.
+
+## Build and run
 
 ```bash
-git clone https://github.com/raizo07/Zovereign-CLI.git
-cd Zovereign-CLI
-./cli/zovereign
+cargo build --release
+./target/release/zovereign
 ```
 
-To use it as `zovereign` from anywhere, put the checkout on your `PATH` or link
-it:
+Install it on your `PATH`:
 
 ```bash
-ln -s "$PWD/cli/zovereign" /usr/local/bin/zovereign
+cargo install --path crates/zovereign-cli
 ```
 
-Run with no arguments on a fresh machine and it walks you through installation.
-On an installed machine it prints status and hints at the next step.
+## Quick start
 
-## What it will not do
-
-The stack's data lives in the `zovereign-data` Docker volume: about 300 GB that
-takes hours to rebuild. The CLI treats it as the one thing worth protecting.
-
-- It never runs `docker volume prune`, `down -v`, or removes a volume as
-  cleanup. A volume is deleted only by `uninstall --purge`, after typing the
-  volume's name.
-- `uninstall` keeps the volume by default; a later install reuses it with no
-  download.
-- `repair` deletes at most one component (`/data/zakura` or
-  `/data/lightwalletd`), never the other, and never the volume.
-- Helper containers are started with `--pull=never`, so looking at your data
-  never triggers a surprise download.
-- Non-interactive shells cannot install, update, or repair without `--yes`.
+```bash
+zovereign                 # install if missing, otherwise show status
+zovereign status          # phase, bytes, percentage, rate, ETA, health
+zovereign --update        # move to a newer image, keeping your data
+zovereign doctor          # explain what is wrong, change nothing
+zovereign repair          # apply the smallest safe fix
+zovereign service install # keep the stack running after a reboot
+```
 
 ## Commands
 
-| Command | What it does |
+| Command | Purpose |
 | --- | --- |
-| `zovereign` | Install if missing, otherwise show status. |
-| `zovereign install` | Preflight, then create the volume and container and follow the bootstrap. `--dry-run` stops after the plan, `--build` builds from the checkout. |
-| `zovereign status` | Container health, bootstrap phase, bytes and percentage, rate, ETA, and per-component restore state. `--json` for scripts. |
-| `zovereign --update` / `zovereign update` | Compare the local image digest with the registry and rebuild the container on the same volume. `--check` only reports. |
-| `zovereign doctor` | Check Docker, CPU, RAM, storage, ports, data layout, and logs. Changes nothing. |
-| `zovereign repair` | Apply the smallest safe fix for the first problem found. `--dry-run` shows the plan. |
-| `zovereign start` / `stop` / `restart` | Control the container. Databases stay on disk. |
-| `zovereign logs [-f] [--tail N]` | Follow container logs. |
-| `zovereign service install` | Install a launchd (macOS) or systemd user unit (Linux) that runs `zovereign daemon` after boot. |
-| `zovereign uninstall [--purge]` | Remove the container; keep the data unless `--purge`. |
+| `check` | Capability checks only. Exit 3 when the machine is not ready. |
+| `install` | Checks, then volume, container, and a live bootstrap. `--dry-run` stops at the plan; `--local-image` never pulls; `--build` builds from the current checkout. |
+| `adopt` | Take ownership of a container installed by hand. It is not modified. |
+| `status` | Health, bootstrap progress, per-component restore state. `--json` for scripts, `--watch` to follow. |
+| `doctor` | Docker, CPU, RAM, storage, ports, data layout, and log analysis. Read-only. |
+| `repair` | Start → recreate → reset one component. `--action` forces a step, `--dry-run` shows the plan. |
+| `update` | Pulls, compares digests, recreates on the same volume, rolls back if the new image does not become healthy. `--check` reports only; `--rollback` returns to the previous image. |
+| `start` / `stop` / `restart` / `logs` | Everyday control. The databases stay on disk. |
+| `service install` | launchd agent (macOS) or systemd user unit (Linux) running `zovereign agent`. |
+| `agent` | The reconcile loop itself; `--once` runs a single pass. |
+| `uninstall` | Removes the container; keeps the data unless `--purge`. |
 
-Global flags work before or after the subcommand: `--json`, `-y/--yes`,
-`--no-color`, `--home DIR`, `--image IMAGE`.
+Global flags: `--json`, `-y/--yes`, `--no-color`, `--config-dir DIR`,
+`--image IMAGE`, `--context NAME`, `--update`.
+
+## Your data is the thing worth protecting
+
+The restore in the `zovereign-data` volume takes hours to rebuild, so the CLI
+will not delete it casually:
+
+- It never runs `docker volume prune`, `compose down`, or removes a volume as
+  cleanup. `uninstall --purge` is the only path, and it makes you type the
+  volume's name.
+- `uninstall` keeps the volume by default; a later install reuses it with no
+  download.
+- `repair` deletes at most one component (`/data/zakura` **or**
+  `/data/lightwalletd`), only after you confirm, and only when its bootstrap
+  marker proves it is incomplete.
+- Helper containers run with `--pull=never`, so inspecting your data never
+  triggers a surprise download.
+- A non-interactive shell cannot install, update, repair, or uninstall without
+  `--yes`.
+- It never modifies a container or volume it did not create.
+- The Docker engine ID recorded at install time is checked before every
+  mutation, so a context that now points at a different machine is refused.
 
 ## What the preflight checks
 
 `install`, `check`, `doctor`, and `repair` share the same checks:
 
-- Docker is installed and its engine answers, starting Docker Desktop on macOS
-  when you agree.
+- The Docker engine answers, and Docker Desktop is started on macOS if you
+  agree.
 - The CPU architecture has a published image (Linux amd64 or arm64).
 - CPU cores and RAM available to Docker's VM, against documented targets.
-- Free disk space, against the 500 GB minimum and 1 TB recommendation. The
-  first sync downloads about 300 GB and needs working room while the archive
-  and the restored database coexist.
+- Free disk space, against the 500 GB minimum and 1 TB recommendation.
 - The P2P and gRPC ports are free, unless this deployment already holds them.
 
 A blocking problem stops the install before anything is created. Warnings are
 reported and do not block.
 
-## Updating
+## Reading progress
 
-`zovereign --update` pulls the configured image and compares its registry
-digest with the digest recorded at install time.
+The image writes `status.json` into the data volume. The CLI reads both shapes
+of that document, so it works with the current image and older ones:
 
-- Same digest: "Already up to date".
-- New digest: it recreates the container on the same volume and waits for
-  health. Nothing is downloaded again. If the new image does not become
-  healthy, it rolls back to the previous image.
-- A different `ZAKURA_DB_MAJOR` is a different on-disk format. The CLI says so
-  and requires typing `UPDATE`, because accepting it means a full restore.
+| Current schema | Earlier schema |
+| --- | --- |
+| `completed_bytes` | `done_bytes` |
+| `service` | `kind` |
+| `compact_block_height` | — |
+| `bytes_per_second`, `eta_seconds` | `bytes_per_second`, `eta_seconds` |
 
-Recorded in `~/.zovereign/state.json`: image, digest, database major, versions,
-install time, and the last repair.
+It is read through a short-lived helper container, so `status` works while the
+stack is mid-bootstrap and never starts a service.
+
+`--json` returns the whole report. Docker itself is only ever invoked through
+the transport in `zovereign-core::docker`, which prefixes `--context` when one
+is configured.
 
 ## Repairing
 
-`zovereign doctor` reports findings; `zovereign repair` acts on the first one.
-The ladder from safest to most expensive:
+`doctor` reports findings; `repair` acts on the first one. The ladder from
+safest to most expensive:
 
-1. **Start** a stopped container. Data is untouched.
-2. **Recreate** the container from the same volume when it is missing or the
-   process is wedged. Data is untouched.
+1. **Start** a stopped container. Data untouched.
+2. **Recreate** the container from the same volume when it is missing or
+   crash-looping. Data untouched; refused when the image is not present
+   locally, so it can never become an implicit pull.
 3. **Reset one component** when its `.bootstrap.json` marker exists but the
-   database does not validate: for example a truncated restore after a power
-   loss. This deletes `/data/zakura` (or `/data/lightwalletd`) and downloads
-   only that snapshot. You are asked first.
+   database does not validate — a truncated restore after a power loss, for
+   example. This deletes `/data/zakura` (or `/data/lightwalletd`) and downloads
+   only that snapshot.
 4. **Free disk space** is reported, never forced: a reset would fail the same
    way.
 
-Known log signatures map to these actions, including checksum failures (the
-archive is discarded and re-fetched automatically) and an incomplete database
-("refusing to replace it"). An existing container or volume that this tool did
-not create is never modified.
+Findings come from the container state, the on-disk layout, and known log
+signatures: checksum failures, incomplete databases, startup crashes, crash
+loops, unsafe archives, and disk exhaustion.
 
 ## The boot service
 
@@ -116,35 +144,42 @@ not create is never modified.
 
 - macOS: `~/Library/LaunchAgents/dev.zovereign.agent.plist`, loaded with
   `launchctl load -w`. `KeepAlive` restarts the supervisor if it dies.
-- Linux: `~/.config/systemd/user/zovereign.service`, enabled with
-  `systemctl --user enable --now zovereign`. Run
-  `loginctl enable-linger $USER` so it also runs when you are logged out.
+- Linux: `~/.config/systemd/user/zovereign-monitor.service`, enabled with
+  `systemctl --user enable --now`. Run `loginctl enable-linger $USER` so it also
+  runs while you are logged out.
 
-The unit runs `zovereign daemon`, which reconciles every 30 seconds: it starts
-the container if it stopped, recreates it if it vanished, and records failures
-in `~/.zovereign/state.json` for the next `zovereign` run to surface. The
-daemon never deletes anything.
+The unit runs `zovereign agent`, which reconciles every 30 seconds: it starts a
+stopped container, recreates a missing one when the image is available, and
+records anything that needs a decision in
+`~/.config/zovereign/installation.json` for the next interactive run. The agent
+never deletes anything.
 
 The container also carries `--restart unless-stopped`, so Docker restarts it
-even without the unit. The unit additionally starts Docker Desktop on macOS
-after a login, which the container alone cannot do.
+even without the unit; the unit additionally starts Docker Desktop on macOS
+after login.
 
 ## Files
 
 | Path | Contents |
 | --- | --- |
-| `~/.zovereign/config.json` | Image, volume, container name, ports, worker count, disk reserve. |
-| `~/.zovereign/state.json` | Recorded digest, versions, install time, health, attention. |
-| `~/.zovereign/logs/` | `zovereign.log` for CLI actions, `daemon.log` for the service. |
+| `~/.config/zovereign/installation.json` | Settings (image, volume, container, ports, workers, disk reserve) and the last known installation (digest, versions, engine ID, health, attention). |
+| `~/.config/zovereign/zovereign.log` | Agent actions. |
 
-Set `ZOVEREIGN_HOME` to keep these elsewhere.
+Override the directory with `--config-dir`, `ZOVEREIGN_CONFIG_DIR`, or
+`XDG_CONFIG_HOME`.
 
 ## Tests
 
-The CLI is tested without Docker: `tests/fake_docker.py` is a stateful stand-in
-that records every invocation, so the tests assert both behaviour and the exact
-commands issued, including a check that no flow can delete a volume.
+The flows run against a stateful fake Docker (`tests/fake_docker.py`) that
+records every invocation, so the suite asserts behaviour *and* the exact
+commands issued — including that no path can delete a volume, that helper
+containers never pull, and that a failed recreate leaves the container in place.
 
 ```bash
-python3 tests/test_cli.py -v
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
+
+CI runs these on Linux and macOS, plus a minimum-supported-Rust check against
+1.89.
