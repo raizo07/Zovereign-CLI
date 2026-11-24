@@ -10,22 +10,30 @@ permissions:
 
 jobs:
   test:
-    name: Python ${{ matrix.python }}
-    runs-on: ubuntu-24.04  # ubuntu-latest (26.04) has no Python 3.9 build
-    timeout-minutes: 10
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.12"]
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python }}
+      - name: Install the toolchain components
+        run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Exercise every CLI flow against a fake docker
-        run: python3 tests/test_cli.py -v
-      - name: Check the CLI starts and describes itself
+        run: cargo test --workspace
+
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check with the documented minimum (1.89)
         run: |
           set -Eeuo pipefail
-          ./cli/zovereign --version
-          ./cli/zovereign --help > /dev/null
+          rustup toolchain install 1.89 --profile minimal
+          cargo +1.89 check --workspace
