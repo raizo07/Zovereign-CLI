@@ -130,6 +130,16 @@ pub struct StatusReport {
     pub findings: Vec<Finding>,
 }
 
+/// The result of comparing the configured image with the registry.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuntimeCheck {
+    /// `None` when the registry digest could not be determined.
+    pub available: Option<bool>,
+    pub local_digest: Option<String>,
+    pub remote_digest: Option<String>,
+    pub detail: String,
+}
+
 /// What `doctor` reports.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -585,6 +595,59 @@ impl Manager {
             findings,
             components: probe.components,
         })
+    }
+
+    /// Ask the registry for the platform digest without downloading the image.
+    pub fn check_runtime(&self) -> Result<RuntimeCheck> {
+        if !self.docker.image_present(&self.cfg.image)? {
+            return Ok(RuntimeCheck {
+                available: Some(true),
+                local_digest: None,
+                remote_digest: None,
+                detail: format!("{} is not present locally", self.cfg.image),
+            });
+        }
+        let local = self.docker.repo_digest(&self.cfg.image);
+        let arch = self.engine_arch()?;
+        let remote = self.registry_digest(&self.cfg.image, &arch);
+        let available = match (&local, &remote) {
+            (Some(local), Some(remote)) => Some(local != remote),
+            _ => None,
+        };
+        let detail = match (&local, &remote) {
+            (Some(_), Some(_)) => format!("registry digest for linux/{arch}"),
+            (None, _) => "the local image has no registry digest (built or loaded locally)".into(),
+            _ => "the registry digest is unavailable (private or unsupported registry)".into(),
+        };
+        Ok(RuntimeCheck {
+            available,
+            local_digest: local,
+            remote_digest: remote,
+            detail,
+        })
+    }
+
+    fn engine_arch(&self) -> Result<String> {
+        let arch = self.docker.engine()?["Architecture"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Ok(match arch.as_str() {
+            "aarch64" | "arm64" => "arm64".to_string(),
+            "x86_64" | "amd64" => "amd64".to_string(),
+            other => other.to_string(),
+        })
+    }
+
+    fn registry_digest(&self, image: &str, arch: &str) -> Option<String> {
+        let index = self.docker.json_or_none(&["manifest", "inspect", image])?;
+        for entry in index.get("manifests")?.as_array()? {
+            let platform = &entry["platform"];
+            if platform["os"] == "linux" && platform["architecture"] == arch {
+                return entry["digest"].as_str().map(str::to_string);
+            }
+        }
+        None
     }
 
     fn volume_bytes(&self) -> Option<u64> {

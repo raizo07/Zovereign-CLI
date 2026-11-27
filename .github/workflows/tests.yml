@@ -23,6 +23,8 @@ jobs:
         run: rustup component add rustfmt clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Exercise the installer against a local fixture release
+        run: sh tests/test_installer.sh
       - name: Exercise every CLI flow against a fake docker
         run: cargo test --workspace
 

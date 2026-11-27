@@ -1,3 +1,5 @@
 /target/
 *.log
+.gh-cache/
+.gh-config/
 .DS_Store

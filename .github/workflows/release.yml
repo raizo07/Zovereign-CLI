@@ -1,0 +1,180 @@
+name: Release the CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag, for example v1.0.0"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and sign, but do not create the release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Require vMAJOR.MINOR.PATCH and an unused tag
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -Eeuo pipefail
+          case "$VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::version must look like v1.2.3, got '$VERSION'"; exit 1 ;;
+          esac
+          if [ "${{ inputs.dry_run }}" != "true" ] && gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::release $VERSION already exists"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: zovereign-linux-amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: zovereign-linux-arm64
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            asset: zovereign-darwin-arm64
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+            asset: zovereign-darwin-amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Add the target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        env:
+          ZOVEREIGN_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p zovereign-cli
+      - name: Stage the binary
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "target/$TARGET/release/zovereign" "$RUNNER_TEMP/out/$ASSET"
+          chmod 0755 "$RUNNER_TEMP/out/$ASSET"
+      - name: Check it runs
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/out/$ASSET" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/out/${{ matrix.asset }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Sign and publish
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/assets
+          merge-multiple: true
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Create checksums and sign them
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -Eeuo pipefail
+          sha256sum zovereign-* > checksums.txt
+          cat checksums.txt
+          cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
+      - name: Verify the signature the way an installer will
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -Eeuo pipefail
+          cosign verify-blob \
+            --bundle checksums.txt.sigstore.json \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            checksums.txt
+      - name: Verify the checksums match the assets
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -Eeuo pipefail
+          sha256sum --check --strict checksums.txt
+      - name: Install from these assets with the shipped installer
+        working-directory: ${{ runner.temp }}/assets
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          # Full verification: the same signature and checksum path an end user takes.
+          ZOVEREIGN_RELEASE_BASE="file://$PWD" \
+            sh "$GITHUB_WORKSPACE/scripts/install-cli.sh" \
+            --version "$VERSION" --dir "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/zovereign" --version
+
+      - name: Publish the release
+        if: ${{ inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Install with:
+
+          ```sh
+          installer=$(curl -fsSL --proto '=https' --proto-redir '=https' \
+            https://raw.githubusercontent.com/REPOSITORY/main/scripts/install-cli.sh) \
+            && /bin/sh -c "$installer"
+          ```
+
+          The checksum manifest is signed by this workflow with Sigstore. The
+          installer verifies that signature and the SHA-256 of the binary before
+          installing anything.
+          NOTES
+          sed -i "s|REPOSITORY|${REPOSITORY}|g" "$RUNNER_TEMP/notes.md"
+          gh release create "$VERSION" \
+            --repo "$REPOSITORY" \
+            --title "zovereign $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            zovereign-* checksums.txt checksums.txt.sigstore.json
+      - name: Report
+        run: |
+          set -Eeuo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "Dry run: signed assets were not published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published ${{ needs.validate.outputs.version }} with four binaries, checksums and a Sigstore bundle." >> "$GITHUB_STEP_SUMMARY"
+          fi

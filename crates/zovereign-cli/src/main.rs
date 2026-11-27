@@ -1,5 +1,6 @@
 //! The `zovereign` command: argument parsing and presentation.
 
+mod self_update;
 mod ui;
 
 use anyhow::{bail, Result};
@@ -21,7 +22,7 @@ const EXIT_ATTENTION: u8 = 4;
 #[derive(Parser)]
 #[command(
     name = "zovereign",
-    version,
+    version = option_env!("ZOVEREIGN_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "Install and manage your own self-sovereign Zcash infrastructure",
     disable_help_subcommand = true
 )]
@@ -99,17 +100,23 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
-    /// Compare with the registry and move to a newer image
+    /// Update the CLI and the runtime, check for updates, or roll back
     Update {
-        /// Report without changing anything
-        #[arg(long)]
+        /// Report available CLI and runtime updates without changing anything
+        #[arg(long, visible_alias = "search")]
         check: bool,
-        /// Return to the previous image
+        /// Return the runtime to the previous image
         #[arg(long)]
         rollback: bool,
         /// Use an image already present on the engine; never pull
         #[arg(long)]
         local_image: bool,
+        /// Update only the CLI binary
+        #[arg(long, conflicts_with_all = ["rollback", "local_image", "runtime_only"])]
+        cli_only: bool,
+        /// Update only the runtime image
+        #[arg(long, conflicts_with_all = ["cli_only", "rollback"])]
+        runtime_only: bool,
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
@@ -156,7 +163,7 @@ enum ServiceAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut console = Console::new(cli.no_color);
+    let mut console = Console::new(cli.no_color, cli.json);
     match run(&cli, &mut console) {
         Ok(code) => code,
         Err(error) => {
@@ -172,7 +179,13 @@ fn run(cli: &Cli, console: &mut Console) -> Result<ExitCode> {
     let mut manager = Manager::load(paths, cli.image.clone(), cli.context.clone())?;
 
     if cli.command.is_none() && cli.update {
-        return update_flow(&manager, console, cli, UpdateOptions::default());
+        return update_flow(
+            &manager,
+            console,
+            cli,
+            UpdateOptions::default(),
+            UpdateScope::Stack,
+        );
     }
 
     match &cli.command {
@@ -248,6 +261,8 @@ fn run(cli: &Cli, console: &mut Console) -> Result<ExitCode> {
             check,
             rollback,
             local_image,
+            cli_only,
+            runtime_only,
             timeout,
         }) => {
             let options = UpdateOptions {
@@ -256,7 +271,19 @@ fn run(cli: &Cli, console: &mut Console) -> Result<ExitCode> {
                 local_image: *local_image,
                 timeout: *timeout,
             };
-            update_flow(&manager, console, cli, options)
+            update_flow(
+                &manager,
+                console,
+                cli,
+                options,
+                UpdateScope::resolve(
+                    *cli_only,
+                    *runtime_only,
+                    *rollback,
+                    *local_image,
+                    cli.image.is_some(),
+                ),
+            )
         }
         Some(Command::Start) => lifecycle(
             &manager,
@@ -494,23 +521,190 @@ fn doctor_flow(manager: &Manager, console: &mut Console, json: bool) -> Result<E
     })
 }
 
+/// Which parts of the installation an update covers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpdateScope {
+    /// The CLI first, then the runtime with the updated CLI.
+    Stack,
+    Cli,
+    Runtime,
+}
+
+impl UpdateScope {
+    fn resolve(
+        cli_only: bool,
+        runtime_only: bool,
+        rollback: bool,
+        local_image: bool,
+        image_given: bool,
+    ) -> Self {
+        if rollback {
+            return Self::Runtime;
+        }
+        if cli_only {
+            return Self::Cli;
+        }
+        if runtime_only || local_image || image_given {
+            return Self::Runtime;
+        }
+        Self::Stack
+    }
+}
+
 fn update_flow(
     manager: &Manager,
     console: &mut Console,
     cli: &Cli,
     options: UpdateOptions,
+    scope: UpdateScope,
 ) -> Result<ExitCode> {
     if !options.check {
         require_confirmation(console, cli.yes, "update")?;
     }
     assert_engine(manager)?;
+
+    if options.check {
+        return check_updates(manager, console, cli, scope);
+    }
+
+    if scope != UpdateScope::Runtime {
+        let check = self_update::check();
+        if let Some(tag) = check.available().map(str::to_string) {
+            console.line("");
+            console.warn(&format!(
+                "CLI update available: {} -> {tag}",
+                check.current.clone().unwrap_or_default()
+            ));
+            if console.confirm("Update the CLI now?", true, cli.yes) {
+                self_update::apply(&tag, None)?;
+                console.ok(&format!("CLI updated to {tag}"));
+                if scope == UpdateScope::Stack {
+                    console.info("Continuing with the updated CLI ...");
+                    return reexec_runtime_update(manager, cli, options.timeout);
+                }
+                return Ok(ExitCode::from(0));
+            }
+            if scope == UpdateScope::Cli {
+                return Ok(ExitCode::from(0));
+            }
+        } else {
+            console.line("");
+            console.info(&format!("CLI {}", check.state()));
+            if scope == UpdateScope::Cli {
+                return Ok(ExitCode::from(0));
+            }
+        }
+    }
+
     console.line("");
     let outcome = manager.update(&options, console, cli.yes)?;
-    if outcome == Outcome::Ready && !options.check && !options.rollback {
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "scope": "runtime",
+                "outcome": match outcome {
+                    Outcome::Ready => "ready",
+                    Outcome::Running => "running",
+                    Outcome::Failed => "failed",
+                    Outcome::DryRun => "dry-run",
+                },
+            }))?
+        );
+    }
+    if outcome == Outcome::Ready && !options.rollback {
         console.line("");
         console.info("Your databases were reused; nothing was re-downloaded.");
     }
     Ok(outcome_code(outcome, console))
+}
+
+/// Report CLI and runtime updates without downloading either one.
+fn check_updates(
+    manager: &Manager,
+    console: &mut Console,
+    cli: &Cli,
+    scope: UpdateScope,
+) -> Result<ExitCode> {
+    let cli_check = if scope == UpdateScope::Runtime {
+        None
+    } else {
+        Some(self_update::check())
+    };
+    let runtime = if scope == UpdateScope::Cli {
+        None
+    } else {
+        manager.check_runtime().ok()
+    };
+
+    let cli_available = cli_check
+        .as_ref()
+        .and_then(|check| check.available())
+        .is_some();
+    let runtime_available = runtime
+        .as_ref()
+        .and_then(|check| check.available)
+        .unwrap_or(false);
+
+    if cli.json {
+        let body = serde_json::json!({
+            "available": cli_available || runtime_available,
+            "cli": cli_check.as_ref().map(|check| check.fields()),
+            "runtime": runtime,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(ExitCode::from(0));
+    }
+
+    console.line("");
+    if let Some(check) = &cli_check {
+        console.field("cli", &check.state());
+    }
+    if let Some(runtime) = &runtime {
+        let state = match runtime.available {
+            Some(true) => "update available".to_string(),
+            Some(false) => "up to date".to_string(),
+            None => "cannot compare".to_string(),
+        };
+        console.field("runtime", &format!("{state} ({})", runtime.detail));
+        if let Some(remote) = &runtime.remote_digest {
+            console.field("registry", &remote.chars().take(19).collect::<String>());
+        }
+    }
+    console.line("");
+    if cli_available || runtime_available {
+        console.info("Run `zovereign update` to apply.");
+    } else {
+        console.ok("Everything is up to date.");
+    }
+    Ok(ExitCode::from(0))
+}
+
+/// Hand the runtime half to the freshly installed binary.
+fn reexec_runtime_update(manager: &Manager, cli: &Cli, timeout: Option<u64>) -> Result<ExitCode> {
+    let executable = std::env::current_exe()?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("update")
+        .arg("--runtime-only")
+        .arg("--config-dir")
+        .arg(&manager.paths.dir);
+    if cli.yes {
+        command.arg("--yes");
+    }
+    if let Some(context) = &cli.context {
+        command.arg("--context").arg(context);
+    }
+    if let Some(image) = &cli.image {
+        command.arg("--image").arg(image);
+    }
+    if let Some(timeout) = timeout {
+        command.arg("--timeout").arg(timeout.to_string());
+    }
+    let status = command.status()?;
+    Ok(ExitCode::from(
+        status.code().unwrap_or(1).clamp(0, 255) as u8
+    ))
 }
 
 fn lifecycle(
