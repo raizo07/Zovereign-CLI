@@ -185,6 +185,16 @@ if command == "volume":
         raise SystemExit(0)
     fail("unsupported volume command")
 
+if command == "manifest":
+    if argv[1] != "inspect":
+        fail("unsupported manifest command")
+    image = argv[-1]
+    entry = (state.get("registry") or {}).get(image)
+    if entry is None:
+        fail("Error: no such manifest: " + image)
+    print(json.dumps(entry))
+    raise SystemExit(0)
+
 if command == "system":
     print(json.dumps({"Volumes": [{"Name": name, "Size": "12.5GB"} for name in state["volumes"]]}))
     raise SystemExit(0)

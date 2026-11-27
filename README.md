@@ -28,11 +28,24 @@ specific reason when the machine is not ready.
 
 ## Install
 
+Releases are signed with Sigstore and published for macOS and Linux on amd64
+and arm64. The installer verifies the signature and the SHA-256 of the binary
+before anything is written, and needs `cosign`:
+
 ```bash
-git clone https://github.com/raizo07/Zovereign-CLI.git
-cd Zovereign-CLI
+installer=$(curl -fsSL --proto '=https' --proto-redir '=https' \
+  https://raw.githubusercontent.com/raizo07/Zovereign-CLI/main/scripts/install-cli.sh) \
+  && /bin/sh -c "$installer"
+```
+
+From a checkout instead:
+
+```bash
 cargo install --path crates/zovereign-cli
 ```
+
+`zovereign update` updates the CLI and then the runtime. `zovereign
+update --search` reports both without downloading either.
 
 ## What it does
 
@@ -52,7 +65,7 @@ zovereign service install # keep the stack running after a reboot
 | `status` | Health, progress, per-component restore state. `--json`, `--watch`. |
 | `doctor` | Docker, CPU, RAM, storage, ports, data layout, logs. Read-only. |
 | `repair` | Start → recreate → reset one component. `--action`, `--dry-run`. |
-| `update` | Digest compare, recreate on the same volume, automatic rollback. `--check`, `--rollback`. |
+| `update` | Updates the CLI, then the runtime. `--search`/`--check` reports without pulling, `--cli-only`, `--runtime-only`, `--rollback`. |
 | `start` / `stop` / `restart` / `logs` | Everyday control. Databases stay on disk. |
 | `service install` | launchd agent (macOS) or systemd user unit (Linux) running `zovereign agent`. |
 | `agent` | The reconcile loop; `--once` runs a single pass. |
@@ -101,6 +114,13 @@ The CLI reads the image's `status.json` in both shapes: the current
 `done_bytes`/`kind` fields. `ZAKURA_SNAPSHOT_MANIFEST` and
 `LIGHTWALLETD_SNAPSHOT_MANIFEST` are forwarded into the container when set, so a
 private catalog works without rebuilding the image.
+
+## Releases
+
+`.github/workflows/release.yml` builds four binaries with the version compiled
+in, writes `checksums.txt`, signs it with Sigstore (keyless, GitHub OIDC), and
+publishes the release. The installer refuses to install without a valid
+signature and a matching checksum.
 
 ## Tests
 

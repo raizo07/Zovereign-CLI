@@ -16,8 +16,8 @@ pub mod service;
 pub use config::{Config, Installation, Paths, Runtime};
 pub use docker::Docker;
 pub use manager::{
-    diagnose, reset_args, run_args, InstallOptions, Manager, Outcome, RepairOptions, StatusReport,
-    UpdateOptions,
+    diagnose, reset_args, run_args, InstallOptions, Manager, Outcome, RepairOptions, RuntimeCheck,
+    StatusReport, UpdateOptions,
 };
 pub use model::{Action, Check, ComponentState, Finding, Level, Probe, Progress};
 pub use report::{Reporter, Silent};

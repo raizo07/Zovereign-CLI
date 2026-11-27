@@ -154,6 +154,23 @@ impl Docker {
             .filter(|id| !id.is_empty()))
     }
 
+    /// The digest recorded when the image was pulled. `None` for local builds,
+    /// which must never be compared with a registry digest.
+    pub fn repo_digest(&self, image: &str) -> Option<String> {
+        let text = self.text_or_none(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RepoDigests}}",
+            image,
+        ])?;
+        let digests: Vec<String> = serde_json::from_str(&text).ok()?;
+        digests
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.rsplit('@').next().map(str::to_string))
+    }
+
     pub fn image_id(&self, image: &str) -> Result<Option<String>> {
         Ok(self
             .text_or_none(&["image", "inspect", "--format", "{{.Id}}", image])

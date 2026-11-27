@@ -570,6 +570,62 @@ fn update_refuses_without_confirmation_in_a_pipeline() {
 }
 
 #[test]
+fn update_check_reports_a_newer_registry_digest_without_pulling() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    let pulls_before = sandbox.state()["pulls"].clone();
+    sandbox.seed(
+        json!({"registry": {"ghcr.io/zcashlabs/zovereign:latest": {"manifests": [
+        {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:bbbb2222"}]}}}),
+    );
+    let output = sandbox.run(&["update", "--check", "--json"]);
+    assert_eq!(code(&output), 0, "{}", combined(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).expect("stdout must be JSON only");
+    assert_eq!(report["available"], true);
+    assert_eq!(report["runtime"]["available"], true);
+    assert_eq!(
+        report["runtime"]["remote_digest"].as_str().unwrap_or(""),
+        "sha256:bbbb2222"
+    );
+    assert_eq!(
+        sandbox.state()["pulls"],
+        pulls_before,
+        "--check must not pull"
+    );
+}
+
+#[test]
+fn update_check_reports_when_the_registry_matches() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.seed(
+        json!({"registry": {"ghcr.io/zcashlabs/zovereign:latest": {"manifests": [
+        {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:aaaa1111"}]}}}),
+    );
+    let output = sandbox.run(&["update", "--search", "--json"]);
+    assert_eq!(code(&output), 0, "{}", combined(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).expect("stdout must be JSON only");
+    assert_eq!(report["available"], false);
+    assert_eq!(report["runtime"]["available"], false);
+}
+
+#[test]
+fn update_cli_only_reports_source_builds_as_unavailable() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["update", "--cli-only", "-y"]);
+    assert_eq!(code(&output), 0, "{}", combined(&output));
+    assert!(
+        combined(&output).contains("source builds"),
+        "{}",
+        combined(&output)
+    );
+    assert!(
+        !sandbox.calls().iter().any(|call| call[0] == "pull"),
+        "nothing should be pulled"
+    );
+}
+
+#[test]
 fn update_check_reports_without_changing_anything() {
     let sandbox = Sandbox::new();
     sandbox.install();

@@ -8,16 +8,19 @@ pub struct Console {
     interactive: bool,
     /// A progress line is on screen and must be cleared before normal output.
     open: bool,
+    /// `--json` keeps stdout machine-readable; human output moves to stderr.
+    to_stderr: bool,
 }
 
 impl Console {
-    pub fn new(no_color: bool) -> Self {
+    pub fn new(no_color: bool, to_stderr: bool) -> Self {
         let stdout_tty = io::stdout().is_terminal();
         let color = !no_color && stdout_tty && std::env::var_os("NO_COLOR").is_none();
         Self {
             color,
             interactive: stdout_tty && io::stdin().is_terminal(),
             open: false,
+            to_stderr,
         }
     }
 
@@ -43,16 +46,24 @@ impl Console {
 
     fn clear(&mut self) {
         if self.open {
-            let mut out = io::stdout();
+            let mut out = self.stream();
             let _ = write!(out, "\r{:<78}\r", "");
             let _ = out.flush();
             self.open = false;
         }
     }
 
+    fn stream(&self) -> Box<dyn Write> {
+        if self.to_stderr {
+            Box::new(io::stderr())
+        } else {
+            Box::new(io::stdout())
+        }
+    }
+
     fn emit(&mut self, text: &str) {
         self.clear();
-        let mut out = io::stdout();
+        let mut out = self.stream();
         let _ = writeln!(out, "{text}");
         let _ = out.flush();
     }
@@ -76,8 +87,13 @@ impl Console {
     /// Ask a question. Never invents an answer in a pipeline.
     fn ask(&mut self, prompt: &str) -> Option<String> {
         self.clear();
-        print!("{prompt}");
-        let _ = io::stdout().flush();
+        if self.to_stderr {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+        } else {
+            print!("{prompt}");
+            let _ = io::stdout().flush();
+        }
         let mut line = String::new();
         match io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => None,
@@ -130,7 +146,7 @@ impl Reporter for Console {
             return;
         }
         let clipped: String = text.chars().take(78).collect();
-        let mut out = io::stdout();
+        let mut out = self.stream();
         let _ = write!(out, "\r{clipped:<78}");
         let _ = out.flush();
         self.open = true;
